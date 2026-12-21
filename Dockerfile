@@ -1,9 +1,10 @@
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 # Claude Code baked into the image: a release (e.g. 2.1.302) or a channel.
-# The claude-code engine still updates it before each review unless the job
-# pins CLAUDE_CODE_VERSION, so this only sets the starting point.
-ARG CLAUDE_CODE_VERSION=latest
+# Keep it equal to DEFAULT_CLAUDE_CODE_VERSION in claude_code_engine.py, so a
+# review on the default needs no install; the engine installs whatever
+# release the job's CLAUDE_CODE_VERSION asks for.
+ARG CLAUDE_CODE_VERSION=2.1.346
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 

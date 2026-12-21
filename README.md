@@ -153,8 +153,10 @@ to the Messages API for triage: each finding gets a severity (`critical`,
 `high`, `medium`, `low`), and style nitpicks are dropped (the note says how
 many). The note lists findings most severe first; a clean review says
 everything looks good. Triage needs `ANTHROPIC_API_KEY`; if it fails, the
-findings are posted unrated.
+findings are posted unrated, minus those `/code-review` itself marked as nits.
 Lower `ANTHROPIC_REVIEW_EFFORT` reports fewer, higher-confidence findings.
+The job log shows the raw `/code-review` result (first 4000 characters) and
+how many findings triage kept.
 
 ```yaml
 claude_review:
@@ -175,11 +177,18 @@ Options for this engine:
 - `ANTHROPIC_TRIAGE_MODEL`: model that rates findings (default: `claude-opus-5-5`)
 - `CLAUDE_CODE_MAX_BUDGET_USD`: spend cap per review (default: `5`)
 - `CLAUDE_CODE_TIMEOUT_SECONDS`: wall-clock limit (default: `1800`)
+- `CLAUDE_CODE_REVIEW_ARGS`: extra `/code-review` arguments, placed after the
+  effort level (default: `--max-findings all --include-nits`, so triage sees
+  every finding and drops the nitpicks itself). Set it to an empty value for
+  the skill's stock behavior. The note footer shows non-empty arguments.
 - `CLAUDE_CODE_VERSION`: Claude Code release to review with, e.g. `2.1.302`, or a
-  channel, `latest` or `stable`. Unset means `latest`: before each review the
-  bot updates the CLI baked into the image to the newest release, and falls back
-  to the baked one if the update fails. A pinned version must install, or the
-  review fails. The note footer shows the version that ran.
+  channel, `latest` or `stable` (default: `2.1.346`, the release baked into the
+  image). The `/code-review` prompt ships with the CLI, so a new release can
+  change how many findings a review reports: from 2.1.347 it reported far
+  fewer at the same model and effort. A channel installs its newest release
+  before each review and falls back to the baked CLI if that fails; a pinned
+  version must install, or the review fails. The note footer shows the version
+  that ran.
 
 Commits missing from a shallow clone are fetched automatically; if that fails,
 set `GIT_DEPTH: 0` on the job. The API-engine options (thinking, output tokens,

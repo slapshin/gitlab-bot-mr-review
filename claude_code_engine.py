@@ -17,6 +17,20 @@ from common import EFFORT_ORDER, Review, ReviewError
 RELEASES_URL = "https://downloads.claude.ai/claude-code-releases"
 CHANNELS = ("latest", "stable")
 
+# Release used when CLAUDE_CODE_VERSION is unset; keep the Dockerfile ARG in
+# step. Pinned because /code-review's prompt ships with the CLI: from 2.1.347
+# it reported far fewer findings at the same model and effort. Bump only after
+# checking a few real reviews on the new release.
+DEFAULT_CLAUDE_CODE_VERSION = "2.1.346"
+
+# Passed to /code-review after the effort level when CLAUDE_CODE_REVIEW_ARGS
+# is unset. Every finding, nits included, goes to triage, which drops the
+# nitpicks itself; an empty CLAUDE_CODE_REVIEW_ARGS gives stock behavior.
+DEFAULT_REVIEW_ARGS = "--max-findings all --include-nits"
+
+# How much of the raw /code-review result the job log shows.
+RAW_LOG_CHARS = 4000
+
 # Read-only tools: the review may explore the repository, never modify it.
 ALLOWED_TOOLS = ",".join(
     [
@@ -80,6 +94,8 @@ APPROVABLE_SEVERITIES = ("medium", "low")
 # no-nitpick guidance above, so a separate Messages API call rates its findings.
 TRIAGE_MODEL = "claude-opus-5-5"
 NITPICK = "nitpick"
+# The severity /code-review itself gives a nit under --include-nits.
+OWN_NIT = "nit"
 
 TRIAGE_SYSTEM = """\
 You triage findings from an automated merge request review. For each finding,
@@ -158,6 +174,14 @@ def resolve_effort():
     return "high"
 
 
+def resolve_review_args():
+    """Read CLAUDE_CODE_REVIEW_ARGS: unset means the default, empty means none."""
+    raw = os.getenv("CLAUDE_CODE_REVIEW_ARGS")
+    if raw is None:
+        return DEFAULT_REVIEW_ARGS
+    return " ".join(raw.split())
+
+
 def installed_version(cli):
     """Return the version of a claude binary, or None when it cannot run."""
     try:
@@ -178,11 +202,12 @@ def channel_version(channel):
 def resolve_cli():
     """Return the claude binary to run, updating it to CLAUDE_CODE_VERSION first.
 
-    An unset CLAUDE_CODE_VERSION follows the latest channel, so every review
-    runs the newest release even on an old image. A channel that cannot be
-    updated falls back to the image's binary; a pinned version must install.
+    An unset CLAUDE_CODE_VERSION means DEFAULT_CLAUDE_CODE_VERSION; the latest
+    or stable channel runs the newest release even on an old image. A channel
+    that cannot be updated falls back to the image's binary; a pinned version
+    must install.
     """
-    target = os.getenv("CLAUDE_CODE_VERSION", "").strip() or "latest"
+    target = os.getenv("CLAUDE_CODE_VERSION", "").strip() or DEFAULT_CLAUDE_CODE_VERSION
     current = installed_version("claude")
 
     wanted = target
@@ -221,7 +246,16 @@ def resolve_cli():
 
 
 def run_review(
-    cli, project_dir, base_sha, head_sha, effort, model, budget_usd, timeout, author_context
+    cli,
+    project_dir,
+    base_sha,
+    head_sha,
+    effort,
+    review_args,
+    model,
+    budget_usd,
+    timeout,
+    author_context,
 ):
     """Run /code-review on base..head and return (review text, cost in USD)."""
     ensure_commit(project_dir, base_sha)
@@ -230,10 +264,11 @@ def run_review(
     # diff_refs.base_sha is already the merge base, so a two-dot range is exact
     # and, unlike three-dot, works in a shallow clone.
     target = f"{base_sha}..{head_sha}"
+    skill_command = " ".join(part for part in ("/code-review", effort, review_args, target) if part)
     command = [
         cli,
         "-p",
-        f"/code-review {effort} {target}",
+        skill_command,
         "--output-format",
         "json",
         "--permission-mode",
@@ -254,7 +289,7 @@ def run_review(
         print("Appending AGENTS.md to the Claude Code system prompt")
         appended.append(agents_md.read_text(encoding="utf-8", errors="replace"))
 
-    print(f"Running Claude Code /code-review {effort} on {target}")
+    print(f"Running Claude Code {skill_command}")
     # A file, not an argument: AGENTS.md can exceed the per-argument size limit.
     with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as prompt_file:
         prompt_file.write("\n\n".join(appended))
@@ -297,6 +332,10 @@ def run_review(
     review = (result.get("result") or "").strip()
     if not review:
         raise ReviewError("Claude Code returned an empty review.")
+    shown = review[:RAW_LOG_CHARS]
+    if len(review) > RAW_LOG_CHARS:
+        shown += f"\n… [{len(review) - RAW_LOG_CHARS} more chars]"
+    print(f"Raw /code-review result ({len(review)} chars):\n{shown}")
     return review, cost
 
 
@@ -321,16 +360,17 @@ def parse_findings(review):
 def triage_findings(findings, author_context):
     """Rate each finding with the Messages API and drop nitpicks.
 
-    Returns (findings to report, nitpicks dropped, triage model), or the
-    findings unchanged with None for the rest when triage cannot run: a review
-    without severities is still worth posting.
+    Returns (findings to report, nitpicks dropped, triage model). When triage
+    cannot run the findings stay unrated, minus those /code-review itself
+    marked as nits, and the model is None: a review without severities is
+    still worth posting.
     """
     if not findings:
         return findings, 0, None
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
         print("Warning: ANTHROPIC_API_KEY is not set; skipping finding triage")
-        return findings, None, None
+        return drop_own_nits(findings)
 
     model = os.getenv("ANTHROPIC_TRIAGE_MODEL", "").strip() or TRIAGE_MODEL
     listing = json.dumps(
@@ -360,7 +400,7 @@ def triage_findings(findings, author_context):
         ratings = json.loads(text)["ratings"]
     except (anthropic.APIError, StopIteration, json.JSONDecodeError, KeyError) as e:
         print(f"Warning: finding triage failed ({e}); posting findings unrated")
-        return findings, None, None
+        return drop_own_nits(findings)
     print(f"Triage with {model}: {response.usage.input_tokens} input, "
           f"{response.usage.output_tokens} output tokens")
 
@@ -374,6 +414,12 @@ def triage_findings(findings, author_context):
             finding = {**finding, "severity": severity}
         kept.append(finding)
     return kept, len(findings) - len(kept), model
+
+
+def drop_own_nits(findings):
+    """Untriaged fallback: drop findings /code-review rated as nits itself."""
+    kept = [f for f in findings if severity_of(f) not in (OWN_NIT, NITPICK)]
+    return kept, len(findings) - len(kept), None
 
 
 def triage_message(listing, author_context):
@@ -450,6 +496,7 @@ def run(project, mr, payload):
         raise ReviewError("Could not resolve the MR base and head commits.")
 
     effort = resolve_effort()
+    review_args = resolve_review_args()
     # Unset means the Claude Code default model, not the API engine's default.
     model = os.getenv("ANTHROPIC_REVIEW_MODEL", "").strip()
     budget = float(os.getenv("CLAUDE_CODE_MAX_BUDGET_USD", "5"))
@@ -468,6 +515,7 @@ def run(project, mr, payload):
         base_sha,
         head_sha,
         effort,
+        review_args,
         model,
         budget,
         timeout,
@@ -477,8 +525,12 @@ def run(project, mr, payload):
 
     findings = parse_findings(review)
     triage_model = None
-    if findings is not None:
+    if findings is None:
+        print("Could not parse findings from the /code-review result; posting it as is")
+    else:
+        raw_count = len(findings)
         findings, nitpicks, triage_model = triage_findings(findings, author_context)
+        print(f"Findings: {raw_count} raw, {len(findings)} kept, {nitpicks or 0} nitpicks dropped")
         review = format_findings(findings, project.web_url, head_sha, nitpicks or 0)
     # Unparsed output or unrated findings never approve.
     approved = findings is not None and all(
@@ -486,6 +538,8 @@ def run(project, mr, payload):
     )
 
     config_parts = [f"Engine: Claude Code {version} `/code-review`", f"effort: `{effort}`"]
+    if review_args:
+        config_parts.append(f"args: `{review_args}`")
     if model:
         config_parts.append(f"model: `{model}`")
     if triage_model:
